@@ -189,6 +189,13 @@ export default function FranimeApp() {
   const [accessMsg, setAccessMsg] = useState<string | null>(null);
 
   const [attempts, setAttempts] = useState<{ url: string; ok: boolean; detail: string }[]>([]);
+  const [manualBridge, setManualBridge] = useState<{
+    payload: { animeId: number; seasonIndex: number; episodeIndex: number; lang: Lang };
+    plan: PlanEntry[];
+    lang: Lang;
+  } | null>(null);
+  const [manualPlayer, setManualPlayer] = useState<number>(0);
+  const [manualText, setManualText] = useState("");
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState("");
   const [dragOver, setDragOver] = useState(false);
@@ -522,22 +529,38 @@ export default function FranimeApp() {
       const base = first.json.base ?? "https://api.franime.fr";
       let lastError = first.json.error ?? "";
       for (const entry of first.json.plan.slice(0, 4)) {
-        setBusy(`Le serveur est bloqué : le navigateur interroge FRAnime (${entry.name})…`);
+        setBusy(`Contournement via le relais du serveur (${entry.name})…`);
         let text: string | null = null;
         const targetUrl = `https://api.franime.fr${entry.path}`;
-        const candidates =
-          base !== "https://api.franime.fr"
+        // api.franime.fr renvoie `access-control-allow-origin: https://franime.fr` :
+        // un fetch direct depuis le navigateur est toujours bloqué par le CORS,
+        // même avec un cookie cf_clearance valide. On passe donc par une URL
+        // same-origin (/api/proxy) qui renvoie ACAO: * et utilise le cookie
+        // enregistré côté serveur.
+        const candidates = [
+          `/api/proxy?url=${encodeURIComponent(targetUrl)}`,
+          ...(base !== "https://api.franime.fr"
             ? [
                 `${base}/api/proxy?url=${encodeURIComponent(targetUrl)}`,
                 `${base}/proxy?url=${encodeURIComponent(targetUrl)}`,
-                `${base}${entry.path}`,
               ]
-            : [targetUrl];
+            : []),
+        ];
         for (const candidate of candidates) {
           try {
-            const response = await fetch(candidate, { credentials: "omit", cache: "no-store" });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            text = await response.text();
+            const response = await fetch(candidate, { cache: "no-store" });
+            const body = await response.text();
+            if (!response.ok) {
+              let detail = `HTTP ${response.status}`;
+              try {
+                const parsed = JSON.parse(body) as { error?: string };
+                if (parsed.error) detail = parsed.error;
+              } catch {
+                /* HTML Cloudflare */
+              }
+              throw new Error(detail);
+            }
+            text = body;
             break;
           } catch (cause) {
             lastError = `${candidate} → ${(cause as Error).message}`;
@@ -555,11 +578,34 @@ export default function FranimeApp() {
         if (next.ok && next.json.stream) return next.json.stream;
         lastError = next.json.error ?? lastError;
       }
+      setManualBridge({
+        payload,
+        plan: first.json.plan,
+        lang: first.json.lang ?? payload.lang,
+      });
+      setManualPlayer(first.json.plan[0]?.player ?? 0);
       throw new Error(
-        `${lastError}. Si ton URL Vercel sert seulement le JSON du catalogue, ajoute une route /api/proxy dessus puis mets cette même URL dans « Accès FRAnime ».`,
+        `${lastError}. Mode manuel disponible ci-dessous : ouvre un lien dans un onglet et colle la réponse.`,
       );
     },
     [],
+  );
+
+  const showStream = useCallback(
+    (anime: Details, sIndex: number, eIndex: number, stream: Stream) => {
+      const target = anime.seasons[sIndex];
+      if (!target) return;
+      setNow({
+        stream,
+        title: anime.title,
+        seasonTitle: target.title,
+        globalNumber: target.globalOffset + eIndex + 1,
+        poster: posterUrl(anime.poster),
+      });
+      void refreshHistory();
+      setTimeout(() => playerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+    },
+    [refreshHistory],
   );
 
   const play = useCallback(
@@ -567,6 +613,7 @@ export default function FranimeApp() {
       const target = anime.seasons[sIndex];
       if (!target) return;
       setError(null);
+      setManualBridge(null);
       setBusy("Résolution de la source…");
       try {
         const stream = await resolveWithBridge({
@@ -575,23 +622,43 @@ export default function FranimeApp() {
           episodeIndex: eIndex,
           lang: wanted,
         });
-        setNow({
-          stream,
-          title: anime.title,
-          seasonTitle: target.title,
-          globalNumber: target.globalOffset + eIndex + 1,
-          poster: posterUrl(anime.poster),
-        });
-        void refreshHistory();
-        setTimeout(() => playerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+        showStream(anime, sIndex, eIndex, stream);
       } catch (cause) {
         setError((cause as Error).message);
       } finally {
         setBusy(null);
       }
     },
-    [resolveWithBridge, refreshHistory],
+    [resolveWithBridge, showStream],
   );
+
+  const submitManualBridge = useCallback(async () => {
+    if (!manualBridge || !manualText.trim() || !details) return;
+    setError(null);
+    setBusy("Décodage de la réponse collée…");
+    try {
+      const res = await postJson<{ stream?: Stream; error?: string }>("/api/franime/resolve", {
+        ...manualBridge.payload,
+        lang: manualBridge.lang,
+        apiResponses: { [String(manualPlayer)]: manualText.trim() },
+      });
+      if (!res.ok || !res.json.stream) {
+        throw new Error(res.json.error ?? `Erreur ${res.status}`);
+      }
+      showStream(
+        details,
+        manualBridge.payload.seasonIndex,
+        manualBridge.payload.episodeIndex,
+        res.json.stream,
+      );
+      setManualBridge(null);
+      setManualText("");
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }, [manualBridge, manualText, manualPlayer, details, showStream]);
 
   const openAnime = useCallback(
     async (id: number, options?: { season?: number; episode?: number; autoplay?: boolean }) => {
@@ -1069,6 +1136,55 @@ export default function FranimeApp() {
         <div className="mb-6 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm leading-relaxed text-red-200">
           {error}
         </div>
+      ) : null}
+
+      {/* mode manuel : le navigateur passe Cloudflare en navigation directe (pas de CORS) */}
+      {manualBridge ? (
+        <section className="mb-6 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5">
+          <h2 className="text-sm font-semibold text-amber-100">
+            Mode navigateur manuel (Vercel sans relais 24/7)
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-400">
+            Ouvre un des liens ci-dessous <strong>dans un nouvel onglet</strong> : en navigation directe,
+            ton navigateur envoie automatiquement <code className="rounded bg-white/10 px-1">cf_clearance</code>
+            et le CORS ne s&apos;applique pas. Passe le contrôle Cloudflare si demandé, copie tout le texte
+            affiché (la réponse contenant <code className="rounded bg-white/10 px-1">watch2</code>) et colle-le ici.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {manualBridge.plan.slice(0, 6).map((entry) => (
+              <button
+                key={entry.player}
+                type="button"
+                onClick={() => {
+                  setManualPlayer(entry.player);
+                  window.open(`https://api.franime.fr${entry.path}`, "_blank", "noopener,noreferrer");
+                }}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  manualPlayer === entry.player
+                    ? "bg-amber-400 text-slate-950"
+                    : "bg-white/10 text-slate-200 hover:bg-white/20"
+                }`}
+              >
+                Ouvrir {entry.name} #{entry.player} ↗
+              </button>
+            ))}
+          </div>
+          <textarea
+            value={manualText}
+            onChange={(event) => setManualText(event.target.value)}
+            rows={4}
+            placeholder='Colle ici la réponse de l&#39;onglet (ex. {"url":"https://...watch2?..."})'
+            className="mt-3 w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-amber-400/60"
+          />
+          <button
+            type="button"
+            disabled={Boolean(busy) || !manualText.trim()}
+            onClick={() => void submitManualBridge()}
+            className="mt-2 rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+          >
+            Décoder et lire ▸
+          </button>
+        </section>
       ) : null}
 
       {/* player */}
