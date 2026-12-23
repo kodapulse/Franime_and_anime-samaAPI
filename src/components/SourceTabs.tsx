@@ -3,11 +3,14 @@
 import { useState } from "react";
 import AniApp from "./AniApp";
 import FranimeApp from "./FranimeApp";
+import HApp from "./HApp";
 
-type Source = "franime" | "sama";
+type Source = "franime" | "sama" | "h";
 
 export default function SourceTabs() {
-  const [source, setSource] = useState<Source>("franime");
+  // FRAnime bloque les IP de datacenter (Cloudflare WAF) : sur Vercel,
+  // anime-sama est la source qui fonctionne sans relais ni cookie.
+  const [source, setSource] = useState<Source>("sama");
 
   return (
     <div>
@@ -36,8 +39,9 @@ export default function SourceTabs() {
         <nav className="mt-6 inline-flex rounded-xl bg-white/5 p-1 text-sm" aria-label="Source">
           {(
             [
-              ["franime", "FRAnime", "catalogue complet"],
-              ["sama", "anime-sama", "source de secours"],
+              ["sama", "anime-sama", "VF / VOSTFR · direct Vercel"],
+              ["h", "H · VOSTFR", "MP4 direct"],
+              ["franime", "FRAnime", "relais ou mode manuel"],
             ] as const
           ).map(([id, label, hint]) => (
             <button
@@ -55,7 +59,7 @@ export default function SourceTabs() {
         </nav>
       </header>
 
-      {source === "franime" ? <FranimeApp /> : <AniApp embedded />}
+      {source === "franime" ? <FranimeApp /> : source === "h" ? <HApp /> : <AniApp embedded />}
 
       <footer className="mx-auto w-full max-w-6xl px-4 pb-10 text-xs leading-relaxed text-slate-600 sm:px-6">
         Cette application n&apos;héberge aucun contenu : elle interroge des sites tiers comme le fait le script ani-cli et affiche les
