@@ -130,6 +130,10 @@ async function fetchWithHeaders(
 ): Promise<{ response: Response; text: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const relayToken = process.env.FRANIME_RELAY_TOKEN;
+  // Le cookie/UA sont transmis tels quels au relais, qui sort depuis l'IP
+  // domestique où cf_clearance a été émis (cf. relay/server.mjs).
+  const isRelay = cfg.base !== DEFAULT_BASE && url.startsWith(cfg.base);
   try {
     const response = await fetch(url, {
       cache: "no-store",
@@ -140,6 +144,7 @@ async function fetchWithHeaders(
         referer: "https://franime.fr/",
         "user-agent": cfg.userAgent,
         ...(cfg.cookie ? { cookie: cfg.cookie } : {}),
+        ...(isRelay && relayToken ? { authorization: `Bearer ${relayToken}` } : {}),
       },
     });
     return { response, text: await response.text() };
@@ -163,6 +168,8 @@ async function faFetch(path: string, timeoutMs = 30_000): Promise<string> {
   const cfg = await getConfig();
   const urls = cfg.base === DEFAULT_BASE ? [`${cfg.base}${path}`] : relayCandidates(cfg.base, path);
   let lastHttpError: Error | null = null;
+  let blockedError: FranimeBlockedError | null = null;
+  let rateLimitError: FranimeRateLimitError | null = null;
   let saw404 = false;
 
   try {
@@ -173,15 +180,31 @@ async function faFetch(path: string, timeoutMs = 30_000): Promise<string> {
           text.slice(0, 6000),
         );
       if (response.status === 403 || (looksBlocked && !response.ok)) {
-        throw new FranimeBlockedError(
-          "Cloudflare bloque l'accès serveur à api.franime.fr (IP du serveur bannie).",
+        let relayMessage: string | null = null;
+        try {
+          const parsed = JSON.parse(text) as { error?: unknown };
+          if (typeof parsed.error === "string") relayMessage = parsed.error;
+        } catch {
+          /* HTML de challenge Cloudflare */
+        }
+        const error = new FranimeBlockedError(
+          relayMessage ??
+            "Cloudflare bloque l'accès serveur à api.franime.fr (IP du serveur bannie).",
           response.status,
         );
+        // En mode relais, un 403 sur le premier candidat ne doit pas empêcher
+        // d'essayer les autres (ex. /api/proxy indisponible mais /api/animes présent).
+        if (cfg.base === DEFAULT_BASE) throw error;
+        blockedError = error;
+        continue;
       }
       if (response.status === 429) {
-        throw new FranimeRateLimitError(
+        const error = new FranimeRateLimitError(
           Number.parseInt(response.headers.get("retry-after") ?? "10", 10) || 10,
         );
+        if (cfg.base === DEFAULT_BASE) throw error;
+        rateLimitError = error;
+        continue;
       }
       if (response.status === 404) {
         saw404 = true;
@@ -194,6 +217,9 @@ async function faFetch(path: string, timeoutMs = 30_000): Promise<string> {
       }
       return text;
     }
+
+    if (blockedError) throw blockedError;
+    if (rateLimitError) throw rateLimitError;
 
     if (cfg.base !== DEFAULT_BASE && saw404) {
       const isMirror = await probeMirrorRoot(cfg.base, cfg, Math.min(timeoutMs, 10_000));
@@ -227,7 +253,21 @@ export async function probeApi(force = false): Promise<ApiProbe> {
   let result: ApiProbe;
   try {
     await faFetch("/api/anime-by-id/1", 9000);
-    result = { state: "ok", message: "api.franime.fr accessible", checkedAt: Date.now() };
+    // Le catalogue peut passer alors que l'endpoint des lecteurs est bloqué :
+    // tester aussi /api/anime/.../vf/0 (un 404 y est normal et signifie que
+    // Cloudflare a laissé passer la requête).
+    try {
+      await faFetch("/api/anime/1/0/0/vf/0", 9000);
+    } catch (error) {
+      if (
+        error instanceof FranimeBlockedError ||
+        error instanceof FranimeRateLimitError ||
+        error instanceof FranimeMirrorOnlyError
+      ) {
+        throw error;
+      }
+    }
+    result = { state: "ok", message: "api.franime.fr accessible (catalogue + lecteurs)", checkedAt: Date.now() };
   } catch (error) {
     if (error instanceof FranimeBlockedError) {
       result = {
@@ -884,10 +924,12 @@ export async function resolveFranimeEpisode(input: {
   let blocked: FranimeBlockedError | null = null;
   const tried: string[] = [];
 
-  for (const entry of plan) {
+  for (const [attemptIndex, entry] of plan.entries()) {
     let answer = input.apiResponses?.[String(entry.player)];
     if (answer === undefined) {
       if (input.apiResponses) continue; // bridge mode: only use what the browser sent
+      // api.franime.fr limite à ~25 appels rapides (429, Retry-After ~10s)
+      if (attemptIndex > 0) await new Promise((resolve) => setTimeout(resolve, 700));
       try {
         answer = await faFetch(entry.path, 20_000);
       } catch (error) {
